@@ -1,0 +1,48 @@
+# Free monthly rebuild of the offline UK data for the RAAH app (map, routing, search), published as a GitHub Release here.
+# The app reads manifest.json from the "map-data-latest" release to find updates.
+name: UK map data
+
+on:
+  schedule:
+    - cron: "17 3 2 * *"   # 03:17 UTC on the 2nd of every month
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Install pmtiles CLI (latest release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tar.gz
+          tar xzf pmtiles.tar.gz pmtiles && sudo mv pmtiles /usr/local/bin/ && pmtiles version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: |
+          python -m venv "$RUNNER_TEMP/valhalla" && "$RUNNER_TEMP/valhalla/bin/pip" install -q "pyvalhalla==3.6.3"
+          python -m venv "$RUNNER_TEMP/tools" && "$RUNNER_TEMP/tools/bin/pip" install -q "pyvalhalla==3.9.3" osmium pyproj openpyxl
+      - name: Build UK data packs
+        env:
+          RAAH_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/map-data-latest
+          VALHALLA_VENV: ${{ runner.temp }}/valhalla
+          TOOLS_VENV: ${{ runner.temp }}/tools
+        run: tools/build_uk_data.sh
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view map-data-latest >/dev/null 2>&1 || gh release create map-data-latest --title "Offline UK data" --notes "Map, routing and search packs built from OpenStreetMap (© OpenStreetMap contributors, ODbL) and OS Code-Point Open (OGL)."
+          for a in $(gh release view map-data-latest --json assets -q '.assets[].name'); do gh release delete-asset map-data-latest "$a" -y; done
+          gh release upload map-data-latest out/* --clobber
