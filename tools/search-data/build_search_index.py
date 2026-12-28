@@ -58,10 +58,14 @@ class Grid:
         return best
 
 
+SIGNAL_CROSSING_REFS = {"pelican", "puffin", "toucan", "pegasus"}
+
+
 class Collector(osmium.SimpleHandler):
     def __init__(self):
         super().__init__()
         self.places, self.streets, self.pois, self.addresses = [], {}, [], []
+        self.signals = []  # (lat, lon, kind): kind 1 junction lights, 2 signal-controlled crossing
 
     @staticmethod
     def centre(obj):
@@ -103,8 +107,31 @@ class Collector(osmium.SimpleHandler):
                     self.pois.append((label, f"{k}:{v}", lat, lon))
                     break
 
+    @staticmethod
+    def signal_kind(tags):
+        """1 for traffic lights at a junction or on the road, 2 for a pedestrian/cycle crossing with lights.
+
+        UK crossings are mapped either way: highway=traffic_signals (+ crossing=traffic_signals), or
+        highway=crossing + crossing=traffic_signals / crossing_ref=pelican|puffin|toucan|pegasus. The
+        routing graph only keeps the first, so both are kept here.
+        """
+        hw = tags.get("highway")
+        crossing = tags.get("crossing")
+        ref = tags.get("crossing_ref")
+        signalled_crossing = crossing == "traffic_signals" or ref in SIGNAL_CROSSING_REFS or tags.get("crossing:signals") == "yes"
+        if hw == "crossing" and signalled_crossing:
+            return 2
+        if hw == "traffic_signals":
+            return 2 if signalled_crossing or tags.get("traffic_signals") == "crossing" else 1
+        return None
+
     def node(self, n):
         if n.tags:
+            kind = self.signal_kind(n.tags)
+            if kind and n.location.valid():
+                lat, lon = n.location.lat, n.location.lon
+                if 49.0 < lat < 61.5 and -9.0 < lon < 2.5:
+                    self.signals.append((round(lat * 1e6), round(lon * 1e6), kind))
             self.handle(n)
 
     def way(self, w):
@@ -128,7 +155,7 @@ def pretty_kind(kind):
 def main(pbf, codepo_zip, out):
     c = Collector()
     c.apply_file(pbf, locations=True, idx="flex_mem")
-    print(f"places {len(c.places)} streets {len(c.streets)} pois {len(c.pois)} addresses {len(c.addresses)}")
+    print(f"places {len(c.places)} streets {len(c.streets)} pois {len(c.pois)} addresses {len(c.addresses)} signals {len(c.signals)}")
 
     grid = Grid()
     for name, kind, lat, lon, rank in c.places:
@@ -148,7 +175,12 @@ def main(pbf, codepo_zip, out):
         -- lat/lon: degrees x 1e5 (about 1 m).
         CREATE TABLE postcodes(pc TEXT PRIMARY KEY, lat INTEGER NOT NULL, lon INTEGER NOT NULL,
                                district INTEGER) WITHOUT ROWID;
+        -- Traffic lights from OpenStreetMap: lat/lon degrees x 1e6; kind 1 junction/road lights,
+        -- 2 signal-controlled pedestrian or cycle crossing (pelican, puffin, toucan, pegasus).
+        CREATE TABLE signals(lat INTEGER NOT NULL, lon INTEGER NOT NULL, kind INTEGER NOT NULL,
+                             PRIMARY KEY(lat, lon)) WITHOUT ROWID;
     """)
+    db.executemany("INSERT OR REPLACE INTO signals VALUES (?,?,?)", c.signals)
     rows = []
     for name, kind, lat, lon, rank in c.places:
         rows.append((name, kind.capitalize(), f"place:{kind}", lat, lon, rank))
@@ -201,6 +233,7 @@ def main(pbf, codepo_zip, out):
     """)
     db.executemany("INSERT INTO meta VALUES (?,?)", [
         ("schema", "1"),
+        ("signals", "1"),
         ("attribution", "© OpenStreetMap contributors (ODbL). Contains OS data © Crown copyright and database right; Royal Mail data © Royal Mail copyright and database right; National Statistics data © Crown copyright and database right."),
     ])
     db.commit()
